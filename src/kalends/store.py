@@ -669,6 +669,8 @@ class PostgresStore:
     def _delete(self, kind: str, pk_value: Any) -> bool:
         table, _columns, pk, _cls = _TABLES[kind]
         with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '60s'")
+            cur.execute("SET LOCAL lock_timeout = '10s'")
             cur.execute(f"DELETE FROM {table} WHERE {pk} = %s", (pk_value,))
             return cur.rowcount > 0
 

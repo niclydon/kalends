@@ -617,7 +617,26 @@ def test_postgres_bulk_delete_fk_race_keeps_the_row():
 
         worker = threading.Thread(target=run_bulk)
         worker.start()
-        time.sleep(1.0)  # let the DELETE reach the lock wait
+        # Prove the DELETE reached the lock wait (not the guard
+        # path): poll until a backend running the bulk DELETE shows
+        # a Lock wait against the holder's uncommitted insert.
+        waiting = False
+        probe = psycopg.connect(dsn)
+        try:
+            for _ in range(100):
+                with probe.cursor() as cur:
+                    cur.execute(
+                        "SELECT count(*) FROM pg_stat_activity"
+                        " WHERE datname = current_database()"
+                        " AND wait_event_type = 'Lock'"
+                        " AND query LIKE 'DELETE FROM calendar_instances%'")
+                    waiting = cur.fetchone()[0] > 0
+                if waiting:
+                    break
+                time.sleep(0.1)
+        finally:
+            probe.close()
+        assert waiting, "bulk DELETE never waited on the holder lock"
         holder.commit()
         worker.join(timeout=30)
         assert not worker.is_alive()
