@@ -205,3 +205,56 @@ def test_reported_anchor_keeps_its_seconds():
     out = project([series], now=NOW)
     assert out.instances
     assert all(i.planned_start.second == 37 for i in out.instances)
+
+
+def _bare_series(rrule: str, **kw) -> Series:
+    base = dict(
+        series_id="test:bare",
+        source_id="test",
+        source_native_id="bare",
+        title="Bare series",
+        owner_kind="system",
+        plane="host-a",
+        cadence_dialect="rrule",
+        cadence_expr=rrule,
+        rrule=rrule,
+    )
+    base.update(kw)
+    return Series(**base)
+
+
+def _ids_at(series, now) -> set:
+    return {i.instance_id for i in project([series], now=now).instances}
+
+
+def test_no_data_daily_series_stable_across_run_times():
+    # Neither anchor_at nor source_updated_at: the fallback anchor is
+    # the run's own clock. Seconds-only snapping left the phase in
+    # run-time hours/minutes (AR finding); the horizon anchor is now
+    # floored to the rule's period grid, so two runs hours apart on
+    # the same day materialise identical ids.
+    s = _bare_series("FREQ=DAILY")
+    early = _ids_at(s, utc("2026-10-30T00:00:11Z"))
+    assert early
+    assert early == _ids_at(s, utc("2026-10-30T05:47:59Z"))
+
+
+def test_no_data_interval_minutely_stable_across_minute_residues():
+    # FREQ=MINUTELY;INTERVAL=5 pins neither BYMINUTE nor BYSECOND:
+    # the phase is the anchor minute mod 5, which is run time unless
+    # the anchor is floored onto the 5-minute grid.
+    s = _bare_series("FREQ=MINUTELY;INTERVAL=5")
+    assert _ids_at(s, utc("2026-10-30T00:03:11Z")) == \
+        _ids_at(s, utc("2026-10-30T00:04:47Z"))
+
+
+def test_no_data_hourly_stable_across_minutes():
+    s = _bare_series("FREQ=HOURLY")
+    assert _ids_at(s, utc("2026-10-30T00:00:11Z")) == \
+        _ids_at(s, utc("2026-10-30T00:41:11Z"))
+
+
+def test_no_data_monthly_stable_within_the_day():
+    s = _bare_series("FREQ=MONTHLY")
+    assert _ids_at(s, utc("2026-10-15T00:00:11Z")) == \
+        _ids_at(s, utc("2026-10-15T05:00:11Z"))

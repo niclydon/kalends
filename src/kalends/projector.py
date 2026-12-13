@@ -183,6 +183,46 @@ def _snap_fallback_anchor(anchor: datetime, rrule_text: Optional[str]) -> dateti
     return anchor.replace(second=0, microsecond=0)
 
 
+def _floor_horizon_anchor(anchor: datetime,
+                          rrule_text: Optional[str]) -> datetime:
+    """Align a pure run-time fallback anchor to the rule's period grid.
+
+    When a series reports neither an occurrence (anchor_at) nor a
+    source stamp (source_updated_at), project() falls back to
+    horizon_start (now - past_days): every component of that value is
+    the run's own clock, so snapping seconds alone leaves the phase
+    in run-time minutes/hours/days and the ids still churn whenever
+    the run time shifts. Flooring the anchor DOWN to a whole multiple
+    of the rule's period, measured from a fixed epoch, makes the
+    floored value move only in whole periods as now advances — and a
+    whole-period anchor shift leaves the expanded occurrence set
+    (and therefore the ids) unchanged: occurrences are
+    anchor + k * period, and the horizon filter trims the window
+    edges exactly as it does for anchored series."""
+    parts = _rrule_parts(rrule_text or "")
+    freq = parts.get("FREQ", "")
+    try:
+        interval = max(1, int(parts.get("INTERVAL", "1")))
+    except ValueError:
+        interval = 1
+    a = anchor.astimezone(timezone.utc)
+    unit_seconds = {"SECONDLY": 1, "MINUTELY": 60, "HOURLY": 3600,
+                    "DAILY": 86400, "WEEKLY": 604800}.get(freq)
+    if unit_seconds is not None:
+        step = timedelta(seconds=unit_seconds * interval)
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        return epoch + ((a - epoch) // step) * step
+    if freq == "MONTHLY":
+        months = a.year * 12 + (a.month - 1)
+        floored = months - (months % interval)
+        year, month0 = divmod(floored, 12)
+        return datetime(year, month0 + 1, 1, tzinfo=timezone.utc)
+    if freq == "YEARLY":
+        return datetime(a.year - (a.year % interval), 1, 1,
+                        tzinfo=timezone.utc)
+    return a.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
 def _phase_approximate(series: Series) -> bool:
     """True when an RRULE series' expansion phase rests on the
     fallback anchor (the source's last-update time) rather than on a
@@ -247,20 +287,24 @@ def project(
         if series.rrule:
             if _phase_approximate(series):
                 series.extensions["phase_approximate"] = True
-            raw_anchor = (
-                _aware(series.anchor_at)
-                or _aware(series.source_updated_at)
-                or horizon_start
-            )
-            if series.anchor_at is None:
-                # Fallback anchor: its sub-minute phase is an artefact
-                # of when this projection happened to run, not a fact
-                # about the cadence. Snap it away (see
-                # _snap_fallback_anchor) so an unchanged series
+            if series.anchor_at is not None:
+                # A reported occurrence: its phase, seconds included,
+                # is data. Untouched.
+                raw_anchor = _aware(series.anchor_at)
+            elif series.source_updated_at is not None:
+                # A source stamp: stable across runs, but its seconds
+                # are the stamp's precision, not cadence phase. Snap
+                # them away (see _snap_fallback_anchor).
+                raw_anchor = _snap_fallback_anchor(
+                    _aware(series.source_updated_at), series.rrule)
+            else:
+                # No anchor and no stamp: the fallback is
+                # horizon_start, pure run time in every component.
+                # Floor it to the rule's period grid (see
+                # _floor_horizon_anchor) so an unchanged series
                 # materialises the SAME instance ids on every run.
-                # A reported occurrence (anchor_at) keeps its phase
-                # untouched: its seconds are data.
-                raw_anchor = _snap_fallback_anchor(raw_anchor, series.rrule)
+                raw_anchor = _floor_horizon_anchor(horizon_start,
+                                                   series.rrule)
             anchor = _effective_anchor(series, raw_anchor, horizon_start)
             starts = expand_rrule(
                 series.rrule, anchor, horizon_start, horizon_end, series.timezone

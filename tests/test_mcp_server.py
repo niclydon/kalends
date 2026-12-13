@@ -514,3 +514,122 @@ def test_delete_bulk_empty_input(seeded):
     assert seeded.delete_series_bulk([]) == {"deleted": 0, "kept": []}
     with pytest.raises(KalendsError):
         seeded.delete_instances_bulk(None)
+
+
+def test_bulk_delete_rejects_bare_string(seeded):
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk("inst-1")
+    with pytest.raises(KalendsError):
+        seeded.delete_series_bulk("cron-host-a:nightly")
+
+
+def test_bulk_delete_rejects_bad_elements(seeded):
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk(["inst-1", None])
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk([""])
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk([42])
+
+
+def test_bulk_delete_rejects_oversize(seeded):
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk([f"i-{n}" for n in range(20_001)])
+
+
+@pytest.mark.skipif(not os.environ.get("KALENDS_TEST_DSN"),
+                    reason="KALENDS_TEST_DSN not set")
+def test_postgres_bulk_delete_multi_chunk_and_guard():
+    from pathlib import Path
+
+    from kalends.store import PostgresStore
+
+    dsn = os.environ["KALENDS_TEST_DSN"]
+    store = PostgresStore(dsn)
+    schema = (Path(__file__).resolve().parents[1]
+              / "schema" / "001_kalends.sql").read_text()
+    with store._connect() as conn, conn.cursor() as cur:
+        cur.execute(schema)
+    svc = KalendsService(store, now_fn=lambda: T0)
+    svc.upsert_source(SOURCE)
+    svc.upsert_series(a_series())
+    ids = [f"bulk-{n}" for n in range(1001)]  # spans three chunks
+    svc.batch_upsert_instances([an_instance(i) for i in ids])
+    svc.upsert_actual(an_actual(instance_id="bulk-0"))
+    try:
+        out = svc.delete_instances_bulk(ids + ["bulk-gone"])
+        assert out == {"deleted": 1000, "kept": ["bulk-0"]}
+        out = svc.delete_instances_bulk(ids)
+        assert out == {"deleted": 0, "kept": ["bulk-0"]}
+    finally:
+        with store._connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM calendar_actuals "
+                        "WHERE source_id = 'cron-host-a'")
+            cur.execute("DELETE FROM calendar_instances "
+                        "WHERE instance_id LIKE 'bulk-%'")
+            cur.execute("DELETE FROM calendar_series "
+                        "WHERE series_id = 'cron-host-a:nightly'")
+            cur.execute("DELETE FROM calendar_sources "
+                        "WHERE source_id = 'cron-host-a'")
+
+
+@pytest.mark.skipif(not os.environ.get("KALENDS_TEST_DSN"),
+                    reason="KALENDS_TEST_DSN not set")
+def test_postgres_bulk_delete_fk_race_keeps_the_row():
+    # The folded NOT EXISTS guard cannot see an actual another
+    # transaction has inserted but not committed; when that
+    # transaction commits, the real FK aborts the chunk (23503) and
+    # the per-row fallback must keep the raced row, delete the rest
+    # of the chunk, and never raise.
+    import threading
+    import time
+
+    import psycopg
+    from pathlib import Path
+
+    from kalends.store import PostgresStore
+
+    dsn = os.environ["KALENDS_TEST_DSN"]
+    store = PostgresStore(dsn)
+    schema = (Path(__file__).resolve().parents[1]
+              / "schema" / "001_kalends.sql").read_text()
+    with store._connect() as conn, conn.cursor() as cur:
+        cur.execute(schema)
+    svc = KalendsService(store, now_fn=lambda: T0)
+    svc.upsert_source(SOURCE)
+    svc.upsert_series(a_series())
+    svc.upsert_instance(an_instance("race-x"))
+    svc.upsert_instance(an_instance("race-y"))
+    holder = psycopg.connect(dsn)
+    try:
+        with holder.cursor() as cur:
+            cur.execute(
+                "INSERT INTO calendar_actuals (source_id,"
+                " source_native_id, series_id, instance_id, fired_at)"
+                " VALUES ('cron-host-a', 'race-run',"
+                " 'cron-host-a:nightly', 'race-x',"
+                " '2026-10-30T03:07:11+00:00')")
+        result: dict = {}
+
+        def run_bulk():
+            result["out"] = svc.delete_instances_bulk(
+                ["race-x", "race-y"])
+
+        worker = threading.Thread(target=run_bulk)
+        worker.start()
+        time.sleep(1.0)  # let the DELETE reach the lock wait
+        holder.commit()
+        worker.join(timeout=30)
+        assert not worker.is_alive()
+        assert result["out"] == {"deleted": 1, "kept": ["race-x"]}
+    finally:
+        holder.close()
+        with store._connect() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM calendar_actuals "
+                        "WHERE source_id = 'cron-host-a'")
+            cur.execute("DELETE FROM calendar_instances "
+                        "WHERE instance_id LIKE 'race-%'")
+            cur.execute("DELETE FROM calendar_series "
+                        "WHERE series_id = 'cron-host-a:nightly'")
+            cur.execute("DELETE FROM calendar_sources "
+                        "WHERE source_id = 'cron-host-a'")

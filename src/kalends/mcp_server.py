@@ -153,6 +153,25 @@ def _page_args(limit: Optional[int], offset: Optional[int]) -> tuple[int, int]:
     return min(limit, MAX_LIST_LIMIT), offset
 
 
+_BULK_DELETE_MAX_IDS = 20_000
+
+
+def _validate_id_list(ids, name: str) -> list:
+    """Bulk-delete input contract: a real list of non-empty string
+    ids, capped per call. A bare string is rejected, never exploded
+    into per-character ids."""
+    if ids is None or isinstance(ids, (str, bytes)):
+        raise KalendsError(f"{name} is required")
+    ids = list(ids)
+    if len(ids) > _BULK_DELETE_MAX_IDS:
+        raise KalendsError(
+            f"{name} exceeds {_BULK_DELETE_MAX_IDS} ids per call")
+    for value in ids:
+        if not isinstance(value, str) or not value:
+            raise KalendsError(f"{name} must be non-empty string ids")
+    return ids
+
+
 class KalendsService:
     """All kalends-mcp tool logic, over a store.
 
@@ -299,15 +318,13 @@ class KalendsService:
         return {"deleted": self.store.delete_instance(instance_id)}
 
     def delete_series_bulk(self, series_ids) -> dict:
-        if series_ids is None:
-            raise KalendsError("series_ids is required")
-        deleted, kept = self.store.delete_series_bulk(list(series_ids))
+        deleted, kept = self.store.delete_series_bulk(
+            _validate_id_list(series_ids, "series_ids"))
         return {"deleted": deleted, "kept": kept}
 
     def delete_instances_bulk(self, instance_ids) -> dict:
-        if instance_ids is None:
-            raise KalendsError("instance_ids is required")
-        deleted, kept = self.store.delete_instances_bulk(list(instance_ids))
+        deleted, kept = self.store.delete_instances_bulk(
+            _validate_id_list(instance_ids, "instance_ids"))
         return {"deleted": deleted, "kept": kept}
 
     def delete_band(self, band_id: str) -> dict:

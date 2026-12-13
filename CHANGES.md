@@ -2,23 +2,41 @@
 
 ## 0.6.3
 
-- Projector: a series whose expansion phase rests on the fallback
-  anchor (no reported occurrence) now has the anchor's seconds
-  snapped to zero before expansion, unless its rule pins seconds
-  (BYSECOND / SECONDLY). Instance ids embed the occurrence time, so
-  run-time seconds in a fallback anchor made every materialised id
-  differ from the previous run's and the writer's stale sweep
-  deleted and re-inserted the whole source every cycle (OB-71148:
-  ~13k of a 13.4k-instance source per cycle). A reported occurrence
-  (anchor_at) keeps its phase untouched.
+- Projector: deterministic instance ids for fallback-anchored
+  series. Instance ids embed the occurrence time, so any run-time
+  component in the expansion anchor makes every materialised id
+  differ from the previous run's, and the writer's stale sweep
+  deletes and re-inserts the whole source every cycle (OB-71148:
+  ~13k of a 13.4k-instance source per cycle, ~122k in the job
+  registry). Two cases: a series with a source stamp
+  (source_updated_at) has the stamp's seconds snapped to zero
+  before expansion, unless its rule pins seconds (BYSECOND /
+  SECONDLY); a series with neither a reported occurrence nor a
+  stamp falls back to the horizon start, pure run time, so that
+  anchor is floored to the rule's own period grid (whole multiples
+  of the period from a fixed epoch), which leaves the expanded
+  occurrence set unchanged as run time advances. A reported
+  occurrence (anchor_at) keeps its phase untouched. Note: for
+  stamp-anchored series whose stamp seconds were stable, planned
+  times shift once by up to 59 s (to :00) when this lands.
 - Stores + MCP: set-based bulk deletes,
-  `kalends_delete_instances_bulk` and `kalends_delete_series_bulk`.
-  One DELETE per chunk with the referential guard folded into the
-  statement (an instance an actual claims, or a series still
-  referenced, is kept and reported, never an error), replacing the
-  one-round-trip-per-row delete path whose server-side cost
-  degradation wedged the cluster (OB-71148). Single-row deletes are
-  unchanged.
+  `kalends_delete_instances_bulk` and `kalends_delete_series_bulk`,
+  replacing the one-round-trip-per-row delete path whose
+  server-side cost degradation wedged the cluster (OB-71148). One
+  DELETE per 500-id chunk with the referential guard folded into
+  the statement (an instance an actual claims, or a series still
+  referenced, is kept and reported); each chunk is its own
+  transaction with bounded statement/lock timeouts, and a chunk
+  whose delete loses the FK race against a concurrently committed
+  referencing row falls back to per-row deletes inside that chunk.
+  Single-row deletes are unchanged.
+- Deploy order for this release (three copies move): the
+  kalends-mcp service checkout first (the new tools must exist
+  before any caller uses them), then the estate sync, then this
+  library checkout (the projector change activates on the sync's
+  next import). The estate sweep also falls back to per-row
+  deletes per slice if the bulk tools are unavailable, so skew
+  degrades instead of failing.
 
 ## 0.6.2
 
