@@ -313,8 +313,16 @@ def test_no_data_monthly_new_york_fires_on_the_first():
 
 
 def test_no_data_huge_interval_does_not_crash_projection():
-    # AR refresh F3: an extreme INTERVAL must degrade the series,
-    # never abort the whole projection with OverflowError.
-    s = _bare_series("FREQ=DAILY;INTERVAL=99999999999999999999")
-    out = project([s], now=utc("2026-10-30T00:00:11Z"))
-    assert len(out.instances) <= 1
+    # AR refresh F3 + targeted re-review B1: an extreme INTERVAL
+    # must degrade the series, never abort the whole projection —
+    # for every frequency (MONTHLY/YEARLY floored to year 0 before
+    # the epoch clamp).
+    for freq in ("DAILY", "MONTHLY", "YEARLY", "WEEKLY", "HOURLY"):
+        s = _bare_series(f"FREQ={freq};INTERVAL=99999999999999999999")
+        out = project([s], now=utc("2026-10-30T00:00:11Z"))
+        assert len(out.instances) <= 1, freq
+    # A poisoned series must not take the healthy ones with it.
+    bad = _bare_series("FREQ=YEARLY;INTERVAL=3000")
+    good = hourly_series()
+    out = project([bad, good], now=utc("2026-10-30T00:00:11Z"))
+    assert any(i.series_id == "test:hourly" for i in out.instances)

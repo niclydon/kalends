@@ -151,7 +151,10 @@ def _effective_anchor(
     if step is not None:
         span = anchor - horizon_start
         periods = span // (step * interval) + 1
-        return anchor - periods * step * interval
+        try:
+            return anchor - periods * step * interval
+        except (ValueError, OverflowError):
+            return anchor  # degenerate interval: keep the anchor
     if freq in ("MONTHLY", "YEARLY"):
         from dateutil.relativedelta import relativedelta
 
@@ -161,7 +164,10 @@ def _effective_anchor(
         for _ in range(1200):
             if candidate <= horizon_start:
                 return candidate
-            candidate = candidate - step
+            try:
+                candidate = candidate - step
+            except (ValueError, OverflowError):
+                return anchor  # step leaves the valid year range
         return anchor
     return anchor
 
@@ -236,12 +242,15 @@ def _floor_horizon_anchor(anchor: datetime,
                         floored_date.day, tzinfo=zone)
     if freq == "MONTHLY":
         months = a.year * 12 + (a.month - 1)
-        floored = months - (months % interval)
+        # Clamp to the 1970 epoch: an INTERVAL larger than the
+        # anchor's month count would otherwise floor to year 0,
+        # which is not a valid datetime.
+        floored = max(months - (months % interval), 1970 * 12)
         year, month0 = divmod(floored, 12)
         return datetime(year, month0 + 1, 1, tzinfo=zone)
     if freq == "YEARLY":
-        return datetime(a.year - (a.year % interval), 1, 1,
-                        tzinfo=zone)
+        return datetime(max(a.year - (a.year % interval), 1970),
+                        1, 1, tzinfo=zone)
     return datetime(a.year, a.month, a.day, tzinfo=zone)
 
 def _phase_approximate(series: Series) -> bool:
