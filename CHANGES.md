@@ -16,9 +16,11 @@
   anchor is floored to the rule's own period grid (whole multiples
   of the period from a fixed epoch), which leaves the expanded
   occurrence set unchanged as run time advances. A reported
-  occurrence (anchor_at) keeps its phase untouched. Note: for
-  stamp-anchored series whose stamp seconds were stable, planned
-  times shift once by up to 59 s (to :00) when this lands.
+  occurrence (anchor_at) keeps its phase untouched. Note: planned
+  times shift once when this lands — by up to 59 s (to :00) for
+  stamp-anchored series whose stamp seconds were stable, and for
+  horizon-floored interval series by up to one interval step
+  (e.g. a */15 series moves onto the :00/:15/:30/:45 grid).
 - Stores + MCP: set-based bulk deletes,
   `kalends_delete_instances_bulk` and `kalends_delete_series_bulk`,
   replacing the one-round-trip-per-row delete path whose

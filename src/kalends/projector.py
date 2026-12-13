@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from .expand import expand_rrule
+from .expand import _zone, expand_rrule
 from .model import Actual, Band, Instance, Series, Source
 
 SUPERSEDE_TOLERANCE = timedelta(minutes=5)
@@ -184,44 +184,65 @@ def _snap_fallback_anchor(anchor: datetime, rrule_text: Optional[str]) -> dateti
 
 
 def _floor_horizon_anchor(anchor: datetime,
-                          rrule_text: Optional[str]) -> datetime:
-    """Align a pure run-time fallback anchor to the rule's period grid.
+                          rrule_text: Optional[str],
+                          tz_name: Optional[str] = None) -> datetime:
+    """Align a pure run-time fallback anchor to the rule's period
+    grid, in the series' own timezone.
 
     When a series reports neither an occurrence (anchor_at) nor a
     source stamp (source_updated_at), project() falls back to
-    horizon_start (now - past_days): every component of that value is
-    the run's own clock, so snapping seconds alone leaves the phase
-    in run-time minutes/hours/days and the ids still churn whenever
-    the run time shifts. Flooring the anchor DOWN to a whole multiple
-    of the rule's period, measured from a fixed epoch, makes the
-    floored value move only in whole periods as now advances — and a
-    whole-period anchor shift leaves the expanded occurrence set
-    (and therefore the ids) unchanged: occurrences are
-    anchor + k * period, and the horizon filter trims the window
-    edges exactly as it does for anchored series."""
+    horizon_start (now - past_days): every component of that value
+    is the run's own clock, so snapping seconds alone leaves the
+    phase in run-time minutes/hours/days and the ids still churn
+    whenever the run time shifts. Flooring the anchor DOWN to a
+    whole multiple of the rule's period — measured in the series'
+    local wall time from a fixed local epoch, the same frame
+    expand_rrule expands in — makes the floored value move only in
+    whole periods as now advances, and a whole-period anchor shift
+    leaves the expanded occurrence set (and therefore the ids)
+    unchanged: occurrences are anchor + k * period, and the horizon
+    filter trims the window edges exactly as it does for anchored
+    series. (A floored wall time that lands in a DST gap is
+    resolved by dateutil's own dtstart handling, as for any
+    anchored series. COUNT/UNTIL rules are the exception: their
+    window is run-relative by definition, so no anchor choice can
+    make them run-independent; no estate normaliser emits them.)"""
     parts = _rrule_parts(rrule_text or "")
     freq = parts.get("FREQ", "")
     try:
         interval = max(1, int(parts.get("INTERVAL", "1")))
     except ValueError:
         interval = 1
-    a = anchor.astimezone(timezone.utc)
-    unit_seconds = {"SECONDLY": 1, "MINUTELY": 60, "HOURLY": 3600,
-                    "DAILY": 86400, "WEEKLY": 604800}.get(freq)
+    zone = _zone(tz_name)
+    a = anchor.astimezone(zone)
+    epoch = datetime(1970, 1, 1)
+    wall = datetime(a.year, a.month, a.day, a.hour, a.minute, a.second)
+    unit_seconds = {"SECONDLY": 1, "MINUTELY": 60, "HOURLY": 3600}.get(freq)
     if unit_seconds is not None:
-        step = timedelta(seconds=unit_seconds * interval)
-        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-        return epoch + ((a - epoch) // step) * step
+        # Continuous wall-clock grid: every day counts 86400 wall
+        # seconds, so parity holds across days and DST alike. All
+        # arithmetic is on ints; a huge INTERVAL simply floors the
+        # anchor to the epoch instead of overflowing a timedelta.
+        total = ((wall - epoch).days * 86400
+                 + wall.hour * 3600 + wall.minute * 60 + wall.second)
+        step = unit_seconds * interval
+        floored = epoch + timedelta(seconds=total - (total % step))
+        return floored.replace(tzinfo=zone)
+    if freq in ("DAILY", "WEEKLY"):
+        days = (a.date() - epoch.date()).days
+        step = interval * (7 if freq == "WEEKLY" else 1)
+        floored_date = epoch.date() + timedelta(days=days - (days % step))
+        return datetime(floored_date.year, floored_date.month,
+                        floored_date.day, tzinfo=zone)
     if freq == "MONTHLY":
         months = a.year * 12 + (a.month - 1)
         floored = months - (months % interval)
         year, month0 = divmod(floored, 12)
-        return datetime(year, month0 + 1, 1, tzinfo=timezone.utc)
+        return datetime(year, month0 + 1, 1, tzinfo=zone)
     if freq == "YEARLY":
         return datetime(a.year - (a.year % interval), 1, 1,
-                        tzinfo=timezone.utc)
-    return a.replace(hour=0, minute=0, second=0, microsecond=0)
-
+                        tzinfo=zone)
+    return datetime(a.year, a.month, a.day, tzinfo=zone)
 
 def _phase_approximate(series: Series) -> bool:
     """True when an RRULE series' expansion phase rests on the
@@ -303,8 +324,8 @@ def project(
                 # Floor it to the rule's period grid (see
                 # _floor_horizon_anchor) so an unchanged series
                 # materialises the SAME instance ids on every run.
-                raw_anchor = _floor_horizon_anchor(horizon_start,
-                                                   series.rrule)
+                raw_anchor = _floor_horizon_anchor(
+                    horizon_start, series.rrule, series.timezone)
             anchor = _effective_anchor(series, raw_anchor, horizon_start)
             starts = expand_rrule(
                 series.rrule, anchor, horizon_start, horizon_end, series.timezone

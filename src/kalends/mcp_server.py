@@ -160,15 +160,19 @@ def _validate_id_list(ids, name: str) -> list:
     """Bulk-delete input contract: a real list of non-empty string
     ids, capped per call. A bare string is rejected, never exploded
     into per-character ids."""
-    if ids is None or isinstance(ids, (str, bytes)):
+    if ids is None or isinstance(ids, (str, bytes, dict)):
         raise KalendsError(f"{name} is required")
-    ids = list(ids)
+    try:
+        ids = list(ids)
+    except TypeError:
+        raise KalendsError(f"{name} must be a list of ids") from None
     if len(ids) > _BULK_DELETE_MAX_IDS:
         raise KalendsError(
             f"{name} exceeds {_BULK_DELETE_MAX_IDS} ids per call")
     for value in ids:
-        if not isinstance(value, str) or not value:
-            raise KalendsError(f"{name} must be non-empty string ids")
+        if not isinstance(value, str) or not value or len(value) > 512:
+            raise KalendsError(
+                f"{name} must be non-empty string ids (max 512 chars)")
     return ids
 
 

@@ -816,9 +816,11 @@ class PostgresStore:
 
         Ids are sorted first, so concurrent bulk callers acquire row
         locks in the same canonical order. Each chunk commits on its
-        own with bounded statement/lock timeouts, so a chunk failure
-        costs that chunk, never the whole call, and locks are held
-        for at most one chunk. The folded NOT EXISTS guard cannot see
+        own with bounded statement/lock timeouts, and locks are held
+        for at most one chunk: an FK-race chunk (23503) falls back to
+        per-row deletes and the call continues; any other chunk error
+        aborts the call with earlier chunks already committed. The
+        folded NOT EXISTS guard cannot see
         a referencing row another transaction has inserted but not
         committed; when that transaction commits, the real FK raises
         (SQLSTATE 23503) and aborts the chunk. That chunk then falls
@@ -848,7 +850,9 @@ class PostgresStore:
                     try:
                         if single_delete(row_id):
                             deleted += 1
-                    except Exception:
+                    except Exception as exc2:
+                        if getattr(exc2, "sqlstate", None) != "23503":
+                            raise
                         kept.append(row_id)
         return deleted, sorted(kept)
 

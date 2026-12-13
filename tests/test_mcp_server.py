@@ -652,3 +652,12 @@ def test_postgres_bulk_delete_fk_race_keeps_the_row():
                         "WHERE series_id = 'cron-host-a:nightly'")
             cur.execute("DELETE FROM calendar_sources "
                         "WHERE source_id = 'cron-host-a'")
+
+
+def test_bulk_delete_rejects_mapping_and_scalar(seeded):
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk({"inst-1": True})
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk(42)
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk(["x" * 513])

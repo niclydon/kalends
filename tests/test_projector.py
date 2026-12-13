@@ -256,5 +256,65 @@ def test_no_data_hourly_stable_across_minutes():
 
 def test_no_data_monthly_stable_within_the_day():
     s = _bare_series("FREQ=MONTHLY")
-    assert _ids_at(s, utc("2026-10-15T00:00:11Z")) == \
-        _ids_at(s, utc("2026-10-15T05:00:11Z"))
+    # A now whose horizon contains a 1st (with the default 7/14-day
+    # window a bare monthly series is legitimately absent mid-month,
+    # exactly like an anchored one).
+    ids = _ids_at(s, utc("2026-10-30T00:00:11Z"))
+    assert ids
+    assert ids == _ids_at(s, utc("2026-10-30T05:00:11Z"))
+
+
+def test_no_data_daily_new_york_phase_survives_dst():
+    # The floor is computed in the series' own wall time: a DAILY
+    # no-data series in a DST-observing zone keeps a constant local
+    # phase (00:00) across the spring-forward transition, and the
+    # occurrences on shared dates are identical between a pre- and
+    # a post-transition run. (AR refresh F1: UTC flooring flipped
+    # the local phase 19:00 <-> 20:00 and re-churned every id.)
+    from zoneinfo import ZoneInfo
+    s = _bare_series("FREQ=DAILY", timezone="America/New_York")
+    ny = ZoneInfo("America/New_York")
+
+    def shared_ids(now):
+        # The intersection of the two runs' horizons: [Mar 13,
+        # Mar 15 12:00Z]. Occurrences on shared dates must be
+        # identical; dates outside a run's own horizon legitimately
+        # differ (that is the window, not churn).
+        out = project([s], now=now).instances
+        return {i.instance_id for i in out
+                if utc("2026-03-14T00:00:00Z") <= i.planned_start
+                < utc("2026-03-15T12:00:00Z")}
+
+    winter = project([s], now=utc("2026-03-01T12:00:00Z")).instances
+    summer = project([s], now=utc("2026-03-20T12:00:00Z")).instances
+    assert winter and summer
+    for inst in winter + summer:
+        local = inst.planned_start.astimezone(ny)
+        assert (local.hour, local.minute) == (0, 0), local
+    shared = shared_ids(utc("2026-03-01T12:00:00Z"))
+    assert shared
+    assert shared == shared_ids(utc("2026-03-20T12:00:00Z"))
+
+
+def test_no_data_monthly_new_york_fires_on_the_first():
+    # AR refresh F2: the MONTHLY floor is the 1st in LOCAL time, so
+    # the series stays monthly in its own zone.
+    from zoneinfo import ZoneInfo
+    s = _bare_series("FREQ=MONTHLY", timezone="America/New_York")
+    ny = ZoneInfo("America/New_York")
+    # Nows chosen so a 1st falls inside the default 7/14-day
+    # horizon (a monthly series outside its window is absent, as
+    # for any anchored monthly series).
+    for now in (utc("2026-10-30T12:00:00Z"), utc("2026-11-30T12:00:00Z")):
+        out = project([s], now=now).instances
+        assert out
+        for inst in out:
+            assert inst.planned_start.astimezone(ny).day == 1
+
+
+def test_no_data_huge_interval_does_not_crash_projection():
+    # AR refresh F3: an extreme INTERVAL must degrade the series,
+    # never abort the whole projection with OverflowError.
+    s = _bare_series("FREQ=DAILY;INTERVAL=99999999999999999999")
+    out = project([s], now=utc("2026-10-30T00:00:11Z"))
+    assert len(out.instances) <= 1
