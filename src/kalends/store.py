@@ -182,6 +182,7 @@ class KalendsStore(Protocol):
     def upsert_series(self, series: Series) -> Series: ...
     def batch_upsert_series(self, rows: list[Series]) -> int: ...
     def delete_series(self, series_id: str) -> bool: ...
+    def delete_series_bulk(self, series_ids: list[str]) -> tuple[int, list[str]]: ...
 
     # instances
     def list_instances(self, series_id=None, source_id=None, from_ts=None,
@@ -193,6 +194,7 @@ class KalendsStore(Protocol):
     def batch_replace_instances(self, source_id: str, horizon_start: datetime,
                                 horizon_end: datetime, rows: list[Instance]) -> tuple[int, int]: ...
     def delete_instance(self, instance_id: str) -> bool: ...
+    def delete_instances_bulk(self, instance_ids: list[str]) -> tuple[int, list[str]]: ...
 
     # bands
     def list_bands(self, owner_id=None, owner_kind=None, plane=None, status=None, source_id=None,
@@ -333,6 +335,24 @@ class InMemoryStore:
     def delete_series(self, series_id):
         return self.series.pop(series_id, None) is not None
 
+    def delete_series_bulk(self, series_ids):
+        kept: list[str] = []
+        deleted = 0
+        for series_id in dict.fromkeys(series_ids):
+            if series_id not in self.series:
+                continue
+            referenced = (
+                any(i.series_id == series_id for i in self.instances.values())
+                or any(a.get("series_id") == series_id
+                       for a in self.actuals.values())
+            )
+            if referenced:
+                kept.append(series_id)
+            else:
+                del self.series[series_id]
+                deleted += 1
+        return deleted, sorted(kept)
+
     # -- instances ---------------------------------------------------------
 
     def list_instances(self, series_id=None, source_id=None, from_ts=None,
@@ -372,6 +392,20 @@ class InMemoryStore:
 
     def delete_instance(self, instance_id):
         return self.instances.pop(instance_id, None) is not None
+
+    def delete_instances_bulk(self, instance_ids):
+        kept: list[str] = []
+        deleted = 0
+        for instance_id in dict.fromkeys(instance_ids):
+            if instance_id not in self.instances:
+                continue
+            if any(a.get("instance_id") == instance_id
+                   for a in self.actuals.values()):
+                kept.append(instance_id)
+            else:
+                del self.instances[instance_id]
+                deleted += 1
+        return deleted, sorted(kept)
 
     # -- bands -------------------------------------------------------------
 
@@ -514,6 +548,11 @@ def _sync_note(status: Optional[str], note: Optional[str]) -> Optional[str]:
 # Postgres store
 # ---------------------------------------------------------------------------
 
+# Chunk size for the set-based bulk deletes. Each chunk is ONE delete
+# statement (plus one presence re-check), so a 13k-id sweep is ~27
+# statements instead of ~13k round trips.
+_BULK_DELETE_CHUNK = 500
+
 _TABLES = {
     "source": ("calendar_sources", SOURCE_COLUMNS, "source_id", Source),
     "series": ("calendar_series", SERIES_COLUMNS, "series_id", Series),
@@ -630,6 +669,8 @@ class PostgresStore:
     def _delete(self, kind: str, pk_value: Any) -> bool:
         table, _columns, pk, _cls = _TABLES[kind]
         with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '60s'")
+            cur.execute("SET LOCAL lock_timeout = '10s'")
             cur.execute(f"DELETE FROM {table} WHERE {pk} = %s", (pk_value,))
             return cur.rowcount > 0
 
@@ -769,6 +810,70 @@ class PostgresStore:
     def delete_series(self, series_id):
         return self._delete("series", series_id)
 
+    def _bulk_delete(self, ids, delete_sql, present_sql, pk,
+                     single_delete):
+        """Chunked set-based delete, one transaction per chunk.
+
+        Ids are sorted first, so concurrent bulk callers acquire row
+        locks in the same canonical order. Each chunk commits on its
+        own with bounded statement/lock timeouts, and locks are held
+        for at most one chunk: an FK-race chunk (23503) falls back to
+        per-row deletes and the call continues; any other chunk error
+        aborts the call with earlier chunks already committed. The
+        folded NOT EXISTS guard cannot see
+        a referencing row another transaction has inserted but not
+        committed; when that transaction commits, the real FK raises
+        (SQLSTATE 23503) and aborts the chunk. That chunk then falls
+        back to per-row deletes, where the FK loser is simply kept —
+        the single-row contract. Returns (deleted_count, kept_ids)
+        with kept_ids sorted; ids that do not exist are counted as
+        neither."""
+        ordered = sorted(dict.fromkeys(ids))
+        deleted = 0
+        kept: list[str] = []
+        for start in range(0, len(ordered), _BULK_DELETE_CHUNK):
+            chunk = ordered[start:start + _BULK_DELETE_CHUNK]
+            try:
+                with self._connect() as conn, conn.cursor() as cur:
+                    cur.execute("SET LOCAL statement_timeout = '60s'")
+                    cur.execute("SET LOCAL lock_timeout = '10s'")
+                    cur.execute(delete_sql, (chunk,))
+                    n = cur.rowcount
+                    cur.execute(present_sql, (chunk,))
+                    present = [row[pk] for row in cur.fetchall()]
+                deleted += n
+                kept.extend(present)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) != "23503":
+                    raise
+                for row_id in chunk:
+                    try:
+                        if single_delete(row_id):
+                            deleted += 1
+                    except Exception as exc2:
+                        if getattr(exc2, "sqlstate", None) != "23503":
+                            raise
+                        kept.append(row_id)
+        return deleted, sorted(kept)
+
+
+    def delete_series_bulk(self, series_ids):
+        """Set-based series delete; see delete_instances_bulk."""
+        return self._bulk_delete(
+            series_ids,
+            "DELETE FROM calendar_series s "
+            "WHERE s.series_id = ANY(%s) "
+            "AND NOT EXISTS (SELECT 1 FROM calendar_instances i "
+            "WHERE i.series_id = s.series_id) "
+            "AND NOT EXISTS (SELECT 1 FROM calendar_actuals a "
+            "WHERE a.series_id = s.series_id)",
+            "SELECT series_id FROM calendar_series "
+            "WHERE series_id = ANY(%s)",
+            "series_id",
+            self.delete_series,
+        )
+
+
     # -- instances -------------------------------------------------------------
 
     def list_instances(self, series_id=None, source_id=None, from_ts=None,
@@ -823,6 +928,30 @@ class PostgresStore:
 
     def delete_instance(self, instance_id):
         return self._delete("instance", instance_id)
+
+    def delete_instances_bulk(self, instance_ids):
+        """Set-based instance delete with the calendar_actuals FK
+        guard folded into the statement: an instance an actual claims
+        is NOT deleted, mirroring the single-row contract where an FK
+        failure means "kept". This is the delete path a full-source
+        stale sweep must use: a handful of chunk statements instead
+        of one round trip per row (the OB-71148 shape: ~13k
+        single-row deletes per 15-minute cycle, each paying an FK
+        probe, whose server-side cost degradation wedged the
+        cluster). Chunking, transactions, timeouts and the FK-race
+        fallback live in _bulk_delete."""
+        return self._bulk_delete(
+            instance_ids,
+            "DELETE FROM calendar_instances i "
+            "WHERE i.instance_id = ANY(%s) "
+            "AND NOT EXISTS (SELECT 1 FROM calendar_actuals a "
+            "WHERE a.instance_id = i.instance_id)",
+            "SELECT instance_id FROM calendar_instances "
+            "WHERE instance_id = ANY(%s)",
+            "instance_id",
+            self.delete_instance,
+        )
+
 
     # -- bands ---------------------------------------------------------------
 

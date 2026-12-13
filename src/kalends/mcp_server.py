@@ -153,6 +153,29 @@ def _page_args(limit: Optional[int], offset: Optional[int]) -> tuple[int, int]:
     return min(limit, MAX_LIST_LIMIT), offset
 
 
+_BULK_DELETE_MAX_IDS = 20_000
+
+
+def _validate_id_list(ids, name: str) -> list:
+    """Bulk-delete input contract: a real list of non-empty string
+    ids, capped per call. A bare string is rejected, never exploded
+    into per-character ids."""
+    if ids is None or isinstance(ids, (str, bytes, dict)):
+        raise KalendsError(f"{name} is required")
+    try:
+        ids = list(ids)
+    except TypeError:
+        raise KalendsError(f"{name} must be a list of ids") from None
+    if len(ids) > _BULK_DELETE_MAX_IDS:
+        raise KalendsError(
+            f"{name} exceeds {_BULK_DELETE_MAX_IDS} ids per call")
+    for value in ids:
+        if not isinstance(value, str) or not value or len(value) > 512:
+            raise KalendsError(
+                f"{name} must be non-empty string ids (max 512 chars)")
+    return ids
+
+
 class KalendsService:
     """All kalends-mcp tool logic, over a store.
 
@@ -297,6 +320,16 @@ class KalendsService:
         if not instance_id:
             raise KalendsError("instance_id is required")
         return {"deleted": self.store.delete_instance(instance_id)}
+
+    def delete_series_bulk(self, series_ids) -> dict:
+        deleted, kept = self.store.delete_series_bulk(
+            _validate_id_list(series_ids, "series_ids"))
+        return {"deleted": deleted, "kept": kept}
+
+    def delete_instances_bulk(self, instance_ids) -> dict:
+        deleted, kept = self.store.delete_instances_bulk(
+            _validate_id_list(instance_ids, "instance_ids"))
+        return {"deleted": deleted, "kept": kept}
 
     def delete_band(self, band_id: str) -> dict:
         if not band_id:
@@ -570,6 +603,7 @@ TOOL_NAMES = (
     "kalends_upsert_band", "kalends_upsert_window", "kalends_upsert_actual",
     # deletes
     "kalends_delete_series", "kalends_delete_instance", "kalends_delete_band",
+    "kalends_delete_series_bulk", "kalends_delete_instances_bulk",
     "kalends_delete_window", "kalends_delete_actual", "kalends_delete_source",
     # batch
     "kalends_batch_upsert_series", "kalends_batch_upsert_instances",
@@ -761,6 +795,20 @@ def build_server(service: KalendsService):
     def kalends_delete_instance(instance_id: str) -> dict:
         """Delete one instance. Returns {deleted: bool}."""
         return service.delete_instance(instance_id)
+
+    @server.tool()
+    def kalends_delete_series_bulk(series_ids: list[str]) -> dict:
+        """Delete many series in a few set-based statements. A series
+        still referenced by an instance or an actual is kept, never an
+        error. Returns {deleted: int, kept: [series_id, ...]}."""
+        return service.delete_series_bulk(series_ids)
+
+    @server.tool()
+    def kalends_delete_instances_bulk(instance_ids: list[str]) -> dict:
+        """Delete many instances in a few set-based statements. An
+        instance an actual claims is kept, never an error. Returns
+        {deleted: int, kept: [instance_id, ...]}."""
+        return service.delete_instances_bulk(instance_ids)
 
     @server.tool()
     def kalends_delete_band(band_id: str) -> dict:

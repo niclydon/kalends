@@ -54,7 +54,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
 
-from .expand import expand_rrule
+from .expand import _zone, expand_rrule
 from .model import Actual, Band, Instance, Series, Source
 
 SUPERSEDE_TOLERANCE = timedelta(minutes=5)
@@ -151,7 +151,10 @@ def _effective_anchor(
     if step is not None:
         span = anchor - horizon_start
         periods = span // (step * interval) + 1
-        return anchor - periods * step * interval
+        try:
+            return anchor - periods * step * interval
+        except (ValueError, OverflowError):
+            return anchor  # degenerate interval: keep the anchor
     if freq in ("MONTHLY", "YEARLY"):
         from dateutil.relativedelta import relativedelta
 
@@ -161,10 +164,94 @@ def _effective_anchor(
         for _ in range(1200):
             if candidate <= horizon_start:
                 return candidate
-            candidate = candidate - step
+            try:
+                candidate = candidate - step
+            except (ValueError, OverflowError):
+                return anchor  # step leaves the valid year range
         return anchor
     return anchor
 
+
+def _snap_fallback_anchor(anchor: datetime, rrule_text: Optional[str]) -> datetime:
+    """Zero the seconds (and microseconds) of a fallback anchor for
+    rules that do not pin seconds themselves.
+
+    Instance ids embed the occurrence time (``series@<start>``), so a
+    fallback anchor carrying the projection run's own seconds makes
+    every materialised id differ from the previous run's: the writer
+    then sees the whole source as stale and deletes and re-inserts it
+    wholesale (the OB-71148 churn: ~13k of a 13.4k-instance source
+    every cycle). BYSECOND rules and SECONDLY cadences keep the
+    anchor exactly as given: there, the seconds are the cadence."""
+    parts = _rrule_parts(rrule_text or "")
+    if "BYSECOND" in parts or parts.get("FREQ", "") == "SECONDLY":
+        return anchor
+    return anchor.replace(second=0, microsecond=0)
+
+
+def _floor_horizon_anchor(anchor: datetime,
+                          rrule_text: Optional[str],
+                          tz_name: Optional[str] = None) -> datetime:
+    """Align a pure run-time fallback anchor to the rule's period
+    grid, in the series' own timezone.
+
+    When a series reports neither an occurrence (anchor_at) nor a
+    source stamp (source_updated_at), project() falls back to
+    horizon_start (now - past_days): every component of that value
+    is the run's own clock, so snapping seconds alone leaves the
+    phase in run-time minutes/hours/days and the ids still churn
+    whenever the run time shifts. Flooring the anchor DOWN to a
+    whole multiple of the rule's period — measured in the series'
+    local wall time from a fixed local epoch, the same frame
+    expand_rrule expands in — makes the floored value move only in
+    whole periods as now advances, and a whole-period anchor shift
+    leaves the expanded occurrence set (and therefore the ids)
+    unchanged: occurrences are anchor + k * period, and the horizon
+    filter trims the window edges exactly as it does for anchored
+    series. (A floored wall time that lands in a DST gap is
+    resolved by dateutil's own dtstart handling, as for any
+    anchored series. COUNT/UNTIL rules are the exception: their
+    window is run-relative by definition, so no anchor choice can
+    make them run-independent; no estate normaliser emits them.)"""
+    parts = _rrule_parts(rrule_text or "")
+    freq = parts.get("FREQ", "")
+    try:
+        interval = max(1, int(parts.get("INTERVAL", "1")))
+    except ValueError:
+        interval = 1
+    zone = _zone(tz_name)
+    a = anchor.astimezone(zone)
+    epoch = datetime(1970, 1, 1)
+    wall = datetime(a.year, a.month, a.day, a.hour, a.minute, a.second)
+    unit_seconds = {"SECONDLY": 1, "MINUTELY": 60, "HOURLY": 3600}.get(freq)
+    if unit_seconds is not None:
+        # Continuous wall-clock grid: every day counts 86400 wall
+        # seconds, so parity holds across days and DST alike. All
+        # arithmetic is on ints; a huge INTERVAL simply floors the
+        # anchor to the epoch instead of overflowing a timedelta.
+        total = ((wall - epoch).days * 86400
+                 + wall.hour * 3600 + wall.minute * 60 + wall.second)
+        step = unit_seconds * interval
+        floored = epoch + timedelta(seconds=total - (total % step))
+        return floored.replace(tzinfo=zone)
+    if freq in ("DAILY", "WEEKLY"):
+        days = (a.date() - epoch.date()).days
+        step = interval * (7 if freq == "WEEKLY" else 1)
+        floored_date = epoch.date() + timedelta(days=days - (days % step))
+        return datetime(floored_date.year, floored_date.month,
+                        floored_date.day, tzinfo=zone)
+    if freq == "MONTHLY":
+        months = a.year * 12 + (a.month - 1)
+        # Clamp to the 1970 epoch: an INTERVAL larger than the
+        # anchor's month count would otherwise floor to year 0,
+        # which is not a valid datetime.
+        floored = max(months - (months % interval), 1970 * 12)
+        year, month0 = divmod(floored, 12)
+        return datetime(year, month0 + 1, 1, tzinfo=zone)
+    if freq == "YEARLY":
+        return datetime(max(a.year - (a.year % interval), 1970),
+                        1, 1, tzinfo=zone)
+    return datetime(a.year, a.month, a.day, tzinfo=zone)
 
 def _phase_approximate(series: Series) -> bool:
     """True when an RRULE series' expansion phase rests on the
@@ -230,13 +317,25 @@ def project(
         if series.rrule:
             if _phase_approximate(series):
                 series.extensions["phase_approximate"] = True
-            anchor = _effective_anchor(
-                series,
-                _aware(series.anchor_at)
-                or _aware(series.source_updated_at)
-                or horizon_start,
-                horizon_start,
-            )
+            if series.anchor_at is not None:
+                # A reported occurrence: its phase, seconds included,
+                # is data. Untouched.
+                raw_anchor = _aware(series.anchor_at)
+            elif series.source_updated_at is not None:
+                # A source stamp: stable across runs, but its seconds
+                # are the stamp's precision, not cadence phase. Snap
+                # them away (see _snap_fallback_anchor).
+                raw_anchor = _snap_fallback_anchor(
+                    _aware(series.source_updated_at), series.rrule)
+            else:
+                # No anchor and no stamp: the fallback is
+                # horizon_start, pure run time in every component.
+                # Floor it to the rule's period grid (see
+                # _floor_horizon_anchor) so an unchanged series
+                # materialises the SAME instance ids on every run.
+                raw_anchor = _floor_horizon_anchor(
+                    horizon_start, series.rrule, series.timezone)
+            anchor = _effective_anchor(series, raw_anchor, horizon_start)
             starts = expand_rrule(
                 series.rrule, anchor, horizon_start, horizon_end, series.timezone
             )
