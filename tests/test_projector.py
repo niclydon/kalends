@@ -158,3 +158,50 @@ def test_unmatched_actual_becomes_standalone_instance():
     assert len(out.instances) == 1
     assert out.instances[0].status == "failed"
     assert out.instances[0].actual_start == utc("2026-10-29T10:00:00Z")
+
+
+def hourly_series(**kw) -> Series:
+    base = dict(
+        series_id="test:hourly",
+        source_id="test",
+        source_native_id="hourly",
+        title="Hourly job",
+        owner_kind="system",
+        plane="host-a",
+        cadence_dialect="cron",
+        cadence_expr="6 * * * *",
+        rrule="FREQ=HOURLY;BYMINUTE=6",
+    )
+    base.update(kw)
+    return Series(**base)
+
+
+def test_fallback_anchor_seconds_do_not_churn_instance_ids():
+    # No anchor_at and no source_updated_at: the projector falls back
+    # to the horizon edge, whose seconds are the projection run's own.
+    # Two runs landing on different seconds must materialise identical
+    # instance ids, or the writer's stale sweep deletes and re-inserts
+    # the whole source every cycle (OB-71148).
+    early = project([hourly_series()], now=utc("2026-10-30T00:00:11Z"))
+    late = project([hourly_series()], now=utc("2026-10-30T00:00:47Z"))
+    assert early.instances
+    assert [i.instance_id for i in early.instances] == [
+        i.instance_id for i in late.instances
+    ]
+    assert all(i.planned_start.second == 0 for i in early.instances)
+
+
+def test_fallback_anchor_from_source_updated_at_is_snapped():
+    series = hourly_series(source_updated_at=utc("2026-10-29T03:07:37Z"))
+    out = project([series], now=NOW)
+    assert out.instances
+    assert all(i.planned_start.second == 0 for i in out.instances)
+
+
+def test_reported_anchor_keeps_its_seconds():
+    # anchor_at is a reported occurrence: its seconds are data, not
+    # an artefact, and the expansion phase must keep them.
+    series = hourly_series(anchor_at=utc("2026-10-29T03:06:37Z"))
+    out = project([series], now=NOW)
+    assert out.instances
+    assert all(i.planned_start.second == 37 for i in out.instances)

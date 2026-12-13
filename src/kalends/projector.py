@@ -166,6 +166,23 @@ def _effective_anchor(
     return anchor
 
 
+def _snap_fallback_anchor(anchor: datetime, rrule_text: Optional[str]) -> datetime:
+    """Zero the seconds (and microseconds) of a fallback anchor for
+    rules that do not pin seconds themselves.
+
+    Instance ids embed the occurrence time (``series@<start>``), so a
+    fallback anchor carrying the projection run's own seconds makes
+    every materialised id differ from the previous run's: the writer
+    then sees the whole source as stale and deletes and re-inserts it
+    wholesale (the OB-71148 churn: ~13k of a 13.4k-instance source
+    every cycle). BYSECOND rules and SECONDLY cadences keep the
+    anchor exactly as given: there, the seconds are the cadence."""
+    parts = _rrule_parts(rrule_text or "")
+    if "BYSECOND" in parts or parts.get("FREQ", "") == "SECONDLY":
+        return anchor
+    return anchor.replace(second=0, microsecond=0)
+
+
 def _phase_approximate(series: Series) -> bool:
     """True when an RRULE series' expansion phase rests on the
     fallback anchor (the source's last-update time) rather than on a
@@ -230,13 +247,21 @@ def project(
         if series.rrule:
             if _phase_approximate(series):
                 series.extensions["phase_approximate"] = True
-            anchor = _effective_anchor(
-                series,
+            raw_anchor = (
                 _aware(series.anchor_at)
                 or _aware(series.source_updated_at)
-                or horizon_start,
-                horizon_start,
+                or horizon_start
             )
+            if series.anchor_at is None:
+                # Fallback anchor: its sub-minute phase is an artefact
+                # of when this projection happened to run, not a fact
+                # about the cadence. Snap it away (see
+                # _snap_fallback_anchor) so an unchanged series
+                # materialises the SAME instance ids on every run.
+                # A reported occurrence (anchor_at) keeps its phase
+                # untouched: its seconds are data.
+                raw_anchor = _snap_fallback_anchor(raw_anchor, series.rrule)
+            anchor = _effective_anchor(series, raw_anchor, horizon_start)
             starts = expand_rrule(
                 series.rrule, anchor, horizon_start, horizon_end, series.timezone
             )

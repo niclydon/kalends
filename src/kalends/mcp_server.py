@@ -298,6 +298,18 @@ class KalendsService:
             raise KalendsError("instance_id is required")
         return {"deleted": self.store.delete_instance(instance_id)}
 
+    def delete_series_bulk(self, series_ids) -> dict:
+        if series_ids is None:
+            raise KalendsError("series_ids is required")
+        deleted, kept = self.store.delete_series_bulk(list(series_ids))
+        return {"deleted": deleted, "kept": kept}
+
+    def delete_instances_bulk(self, instance_ids) -> dict:
+        if instance_ids is None:
+            raise KalendsError("instance_ids is required")
+        deleted, kept = self.store.delete_instances_bulk(list(instance_ids))
+        return {"deleted": deleted, "kept": kept}
+
     def delete_band(self, band_id: str) -> dict:
         if not band_id:
             raise KalendsError("band_id is required")
@@ -570,6 +582,7 @@ TOOL_NAMES = (
     "kalends_upsert_band", "kalends_upsert_window", "kalends_upsert_actual",
     # deletes
     "kalends_delete_series", "kalends_delete_instance", "kalends_delete_band",
+    "kalends_delete_series_bulk", "kalends_delete_instances_bulk",
     "kalends_delete_window", "kalends_delete_actual", "kalends_delete_source",
     # batch
     "kalends_batch_upsert_series", "kalends_batch_upsert_instances",
@@ -761,6 +774,20 @@ def build_server(service: KalendsService):
     def kalends_delete_instance(instance_id: str) -> dict:
         """Delete one instance. Returns {deleted: bool}."""
         return service.delete_instance(instance_id)
+
+    @server.tool()
+    def kalends_delete_series_bulk(series_ids: list[str]) -> dict:
+        """Delete many series in a few set-based statements. A series
+        still referenced by an instance or an actual is kept, never an
+        error. Returns {deleted: int, kept: [series_id, ...]}."""
+        return service.delete_series_bulk(series_ids)
+
+    @server.tool()
+    def kalends_delete_instances_bulk(instance_ids: list[str]) -> dict:
+        """Delete many instances in a few set-based statements. An
+        instance an actual claims is kept, never an error. Returns
+        {deleted: int, kept: [instance_id, ...]}."""
+        return service.delete_instances_bulk(instance_ids)
 
     @server.tool()
     def kalends_delete_band(band_id: str) -> dict:

@@ -481,3 +481,36 @@ def test_postgres_store_live():
         with store._connect() as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM calendar_bands WHERE source_id = 'holds'")
             cur.execute("DELETE FROM calendar_sources WHERE source_id IN ('cron-host-a', 'holds')")
+
+
+# ---------------------------------------------------------------------------
+# Bulk deletes (OB-71148): set-based, FK-guarded, kept never an error
+# ---------------------------------------------------------------------------
+
+def test_delete_instances_bulk_keeps_actual_claimed(seeded):
+    seeded.upsert_instance(an_instance("inst-1"))
+    seeded.upsert_instance(an_instance("inst-2", "2026-10-31T03:07:00+00:00"))
+    seeded.upsert_actual(an_actual(instance_id="inst-1"))
+    out = seeded.delete_instances_bulk(["inst-1", "inst-2", "inst-gone"])
+    assert out == {"deleted": 1, "kept": ["inst-1"]}
+    assert seeded.list_instances()["count"] == 1
+    # A repeat call is a no-op, not an error.
+    out = seeded.delete_instances_bulk(["inst-1", "inst-2"])
+    assert out == {"deleted": 0, "kept": ["inst-1"]}
+
+
+def test_delete_series_bulk_keeps_referenced(seeded):
+    seeded.upsert_series(a_series("cron-host-a:other"))
+    seeded.upsert_instance(an_instance("inst-1"))
+    out = seeded.delete_series_bulk(
+        ["cron-host-a:nightly", "cron-host-a:other", "cron-host-a:gone"])
+    # nightly is referenced by inst-1; other is unreferenced.
+    assert out == {"deleted": 1, "kept": ["cron-host-a:nightly"]}
+    assert seeded.list_series()["count"] == 1
+
+
+def test_delete_bulk_empty_input(seeded):
+    assert seeded.delete_instances_bulk([]) == {"deleted": 0, "kept": []}
+    assert seeded.delete_series_bulk([]) == {"deleted": 0, "kept": []}
+    with pytest.raises(KalendsError):
+        seeded.delete_instances_bulk(None)
