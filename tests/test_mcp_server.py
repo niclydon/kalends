@@ -397,7 +397,7 @@ def test_tool_registry_matches_contract():
         tools = await server.list_tools()
         names = {t.name for t in tools}
         assert names == set(TOOL_NAMES)
-        assert len(names) == 30
+        assert len(names) == 32
         by_name = {t.name: t for t in tools}
         # the range argument is spelled "from" in the schema
         props = by_name["kalends_list_instances"].input_schema["properties"]
@@ -621,7 +621,7 @@ def test_postgres_bulk_delete_fk_race_keeps_the_row():
         # path): poll until a backend running the bulk DELETE shows
         # a Lock wait against the holder's uncommitted insert.
         waiting = False
-        probe = psycopg.connect(dsn)
+        probe = psycopg.connect(dsn, autocommit=True)
         try:
             for _ in range(100):
                 with probe.cursor() as cur:

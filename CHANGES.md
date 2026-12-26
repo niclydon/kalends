@@ -1,5 +1,18 @@
 # Changes
 
+## 0.6.4
+
+- Postgres store: set connection-level session guards on every
+  ``PostgresStore._connect()`` call via libpq startup parameters
+  (OB-71148): ``application_name=kalends-mcp``,
+  ``statement_timeout=60000`` (60s), ``lock_timeout=10000`` (10s),
+  and ``idle_in_transaction_session_timeout=60000`` (60s). Every read,
+  upsert, batch write, and delete now carries these bounds from
+  session startup instead of relying on per-transaction ``SET LOCAL``
+  on deletes only. Existing ``options`` in a caller's DSN are
+  preserved while appending the guard timeouts after them; positive
+  millisecond overrides are accepted on ``PostgresStore(...)``.
+
 ## 0.6.3
 
 - Projector: deterministic instance ids for fallback-anchored
