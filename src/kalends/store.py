@@ -592,6 +592,61 @@ def _row_obj(cls, row: dict):
                   if k in {f.name for f in cls.__dataclass_fields__.values()}})
 
 
+DEFAULT_APPLICATION_NAME = "kalends-mcp"
+DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
+DEFAULT_LOCK_TIMEOUT_MS = 10_000
+DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS = 60_000
+
+
+def _validate_positive_ms(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise KalendsError(f"{name}: must be a positive integer (milliseconds), got {value!r}")
+    return value
+
+
+def _validate_application_name(value: Any) -> str:
+    if not isinstance(value, str):
+        raise KalendsError(f"application_name: must be a non-empty string, got {type(value).__name__}")
+    cleaned = value.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise KalendsError(f"application_name: must be a non-empty printable string, got {value!r}")
+    return cleaned
+
+
+def _build_connect_kwargs(
+    dsn: str,
+    *,
+    application_name: str,
+    statement_timeout_ms: int,
+    lock_timeout_ms: int,
+    idle_in_transaction_session_timeout_ms: int,
+    conninfo_to_dict=None,
+) -> dict[str, Any]:
+    """Build libpq connect kwargs enforcing session guards on every connection.
+
+    Preserves any existing ``options`` tokens already present in ``dsn`` and
+    appends the Kalends guard ``-c`` flags after them so PostgreSQL applies
+    the guard timeouts even if the DSN carried looser values.
+    """
+    existing_options = ""
+    if conninfo_to_dict is not None:
+        try:
+            parsed = conninfo_to_dict(dsn)
+            existing_options = str(parsed.get("options") or "").strip()
+        except Exception:
+            existing_options = ""
+    guard_options = (
+        f"-c statement_timeout={statement_timeout_ms} "
+        f"-c lock_timeout={lock_timeout_ms} "
+        f"-c idle_in_transaction_session_timeout={idle_in_transaction_session_timeout_ms}"
+    )
+    options = f"{existing_options} {guard_options}" if existing_options else guard_options
+    return {
+        "application_name": application_name,
+        "options": options,
+    }
+
+
 class PostgresStore:
     """The production store: the six ``calendar_*`` tables over
     psycopg 3. Construct with a libpq DSN / connection string.
@@ -599,24 +654,63 @@ class PostgresStore:
     Every method is one connection and one transaction. Batch
     methods use a single ``executemany`` inside that transaction, so
     a replace or upsert pass either lands whole or not at all.
+
+    Every connection carries ``application_name`` (default
+    ``kalends-mcp``) and session-level ``statement_timeout`` (60s),
+    ``lock_timeout`` (10s), and ``idle_in_transaction_session_timeout``
+    (60s) via libpq startup parameters (OB-71148).
     """
 
-    def __init__(self, dsn: str):
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        application_name: str = DEFAULT_APPLICATION_NAME,
+        statement_timeout_ms: int = DEFAULT_STATEMENT_TIMEOUT_MS,
+        lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+        idle_in_transaction_session_timeout_ms: int = (
+            DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS
+        ),
+    ):
         try:
             import psycopg
+            from psycopg.conninfo import conninfo_to_dict
             from psycopg.rows import dict_row
         except ImportError as exc:  # pragma: no cover - extra not installed
             raise KalendsError(
                 "PostgresStore needs psycopg: install the mcp extra "
                 "(pip install 'kalends[mcp]')"
             ) from exc
+        self._application_name = _validate_application_name(application_name)
+        self._statement_timeout_ms = _validate_positive_ms(
+            statement_timeout_ms, "statement_timeout_ms")
+        self._lock_timeout_ms = _validate_positive_ms(
+            lock_timeout_ms, "lock_timeout_ms")
+        self._idle_in_transaction_session_timeout_ms = _validate_positive_ms(
+            idle_in_transaction_session_timeout_ms,
+            "idle_in_transaction_session_timeout_ms")
         self._dsn = dsn
         self._psycopg = psycopg
+        self._conninfo_to_dict = conninfo_to_dict
         self._dict_row = dict_row
+        self._connect_kwargs = _build_connect_kwargs(
+            dsn,
+            application_name=self._application_name,
+            statement_timeout_ms=self._statement_timeout_ms,
+            lock_timeout_ms=self._lock_timeout_ms,
+            idle_in_transaction_session_timeout_ms=(
+                self._idle_in_transaction_session_timeout_ms
+            ),
+            conninfo_to_dict=conninfo_to_dict,
+        )
         self._bound_expected_ok: Optional[bool] = None
 
     def _connect(self):
-        return self._psycopg.connect(self._dsn, row_factory=self._dict_row)
+        return self._psycopg.connect(
+            self._dsn,
+            row_factory=self._dict_row,
+            **self._connect_kwargs,
+        )
 
     def _bound_expected_supported(self) -> bool:
         """Whether calendar_instances already carries the
@@ -669,8 +763,6 @@ class PostgresStore:
     def _delete(self, kind: str, pk_value: Any) -> bool:
         table, _columns, pk, _cls = _TABLES[kind]
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute("SET LOCAL statement_timeout = '60s'")
-            cur.execute("SET LOCAL lock_timeout = '10s'")
             cur.execute(f"DELETE FROM {table} WHERE {pk} = %s", (pk_value,))
             return cur.rowcount > 0
 
@@ -835,8 +927,6 @@ class PostgresStore:
             chunk = ordered[start:start + _BULK_DELETE_CHUNK]
             try:
                 with self._connect() as conn, conn.cursor() as cur:
-                    cur.execute("SET LOCAL statement_timeout = '60s'")
-                    cur.execute("SET LOCAL lock_timeout = '10s'")
                     cur.execute(delete_sql, (chunk,))
                     n = cur.rowcount
                     cur.execute(present_sql, (chunk,))
